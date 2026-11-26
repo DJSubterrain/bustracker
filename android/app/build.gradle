@@ -1,0 +1,37 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Each GitHub build gets a higher version number, so a new APK installs over the old one.
+def runNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger()
+
+android {
+    namespace 'io.github.djsubterrain.bustracker'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'io.github.djsubterrain.bustracker'
+        minSdk 24
+        targetSdk 34
+        versionCode runNumber
+        versionName "1.${runNumber}"
+    }
+
+    // A fixed signing key kept in the repo, so every build can update the installed app.
+    // Fine for a personal, sideloaded app; not for publishing on the Play Store.
+    signingConfigs {
+        release {
+            storeFile file('bustracker.keystore')
+            storePassword 'bustracker'
+            keyAlias 'bustracker'
+            keyPassword 'bustracker'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+}
