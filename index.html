@@ -88,8 +88,8 @@ select,input{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border-r
     <label>Only these services <span class="hint">Comma-separated, e.g. 22, 44, X25. Leave blank for all.</span>
       <input id="filter" inputmode="text" autocomplete="off" placeholder="All services">
     </label>
-    <label><span><input type="checkbox" id="trams" style="min-height:auto;width:20px;height:20px;vertical-align:middle"> Include trams</span></label>
-    <label>Data address <span class="hint">Leave as is. Change only if you set up a relay because the browser blocks the TfE feed.</span>
+    <label><span><input type="checkbox" id="trams" style="min-height:auto;width:20px;height:20px;vertical-align:middle"> Show other operators too</span><span class="hint">Off: Lothian Buses and East Coast Buses only.</span></label>
+    <label>Data address <span class="hint">Leave as is. Change only if you set up a relay because the browser blocks the bustimes.org feed.</span>
       <input id="src" inputmode="url" autocomplete="off">
     </label>
     <div class="row"><button type="button" class="btn sec" id="cancel">Cancel</button><button class="btn pri">Save</button></div>
@@ -98,24 +98,33 @@ select,input{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border-r
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 {
-const DEFAULT_SRC='https://tfe-opendata.com/api/v1/vehicle_locations';
+const DEFAULT_SRC='https://bustimes.org/vehicles.json';
+const LOTHIAN=['loth','ecbu']; // Lothian Buses, East Coast Buses (bustimes.org vehicle URL prefixes)
 const CITY=[55.9521,-3.1965]; // Princes Street
 const STALE=5*60; // ignore buses not heard from in 5 minutes
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const load=(k,d)=>{try{const v=localStorage.getItem('bt_'+k);return v===null?d:JSON.parse(v)}catch(e){return d}};
 const save=(k,v)=>{try{localStorage.setItem('bt_'+k,JSON.stringify(v))}catch(e){}};
-const cfg={radius:load('radius',1000),filter:load('filter',''),trams:load('trams',true),src:load('src',DEFAULT_SRC)};
+let src0=load('src',DEFAULT_SRC);if(/tfe-opendata/.test(src0))src0=DEFAULT_SRC;
+const cfg={radius:load('radius',1000),filter:load('filter',''),trams:load('others',false),src:src0};
 
 const map=L.map('map',{zoomControl:false,attributionControl:true}).setView(CITY,15);
-L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap · Data: Transport for Edinburgh'}).addTo(map);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap · Live data: bustimes.org'}).addTo(map);
 const markers=new Map();
 let me=null,meMarker=null,ring=null,follow=true,vehicles=[],timer=null,lastOk=0,usingCity=false;
 
 const dist=(a,b,c,d)=>{const R=6371e3,r=x=>x*Math.PI/180,dl=r(c-a),dn=r(d-b);const h=Math.sin(dl/2)**2+Math.cos(r(a))*Math.cos(r(c))*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(h))};
 const fmtD=m=>m<1000?Math.round(m/10)*10+' m':(m/1000).toFixed(1)+' km';
 const ago=s=>s<60?'just now':Math.round(s/60)+' min ago';
-const kind=v=>(v.vehicle_type==='tram'||(!v.vehicle_type&&+v.vehicle_id>=251&&+v.vehicle_id<=277&&String(v.vehicle_id).length===3))?'tram':(v.service_name?'':'unk');
+const kind=v=>v.service_name?'':'unk';
+const opOf=u=>((String(u||'').match(/\/vehicles\/([a-z]+)-/)||[])[1]||'');
+// Turn a bustimes.org record into the shape the rest of the page uses
+const norm=r=>{const c=r.coordinates||[];const nm=String(r.vehicle?.name||'');return{
+  vehicle_id:String(r.id),fleet:nm.split(' - ')[0]||nm,reg:nm.split(' - ')[1]||'',
+  latitude:c[1],longitude:c[0],heading:r.heading,destination:r.destination||'',
+  service_name:r.service?.line_name||'',op:opOf(r.vehicle?.url),colour:r.vehicle?.colour||'',
+  last_gps_fix:r.datetime?Date.parse(r.datetime)/1000:0}};
 const wanted=()=>cfg.filter.split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
 
 function status(t){$('status').textContent=t}
@@ -131,7 +140,7 @@ function locate(){
     if(!meMarker){meMarker=L.marker(me,{icon:L.divIcon({className:'',html:'<div class="me"></div>',iconSize:[18,18],iconAnchor:[9,9]}),interactive:false,zIndexOffset:1000}).addTo(map)}
     else meMarker.setLatLng(me);
     drawRing();
-    if(follow){map.setView(me,map.getZoom()<14?15:map.getZoom());follow=false}
+    if(follow){map.setView(me,map.getZoom()<14?15:map.getZoom());follow=false;poll()}
     render();
   },e=>{useCity(e.code===1?'Location permission was refused. Allow it for this site in Chrome’s settings, then reload.':'Couldn’t get your location yet.')},{enableHighAccuracy:true,maximumAge:10000,timeout:20000});
 }
@@ -140,13 +149,15 @@ function drawRing(){const c=centre();if(ring)ring.setLatLng(c).setRadius(cfg.rad
 
 async function poll(){
   try{
-    const r=await fetch(cfg.src,{cache:'no-store'});
+    const c=centre(),dLat=cfg.radius/111320*1.1,dLon=dLat/Math.cos(c[0]*Math.PI/180);
+    const q='ymax='+(c[0]+dLat).toFixed(5)+'&xmax='+(c[1]+dLon).toFixed(5)+'&ymin='+(c[0]-dLat).toFixed(5)+'&xmin='+(c[1]-dLon).toFixed(5);
+    const r=await fetch(cfg.src+(cfg.src.includes('?')?'&':'?')+q,{cache:'no-store'});
     if(!r.ok)throw new Error('HTTP '+r.status);
     const j=await r.json();
-    vehicles=Array.isArray(j)?j:(j.vehicles||[]);
+    vehicles=(Array.isArray(j)?j:[]).map(norm);
     lastOk=Date.now();render();
   }catch(e){
-    if(!lastOk)setMsg('<b>Couldn’t load live bus data.</b><br>The browser may be blocking the Transport for Edinburgh feed, or it may be down. ('+esc(e.message)+')<br><br>If this keeps happening, the fix is a small relay. Open ⚙ to change the data address once one is set up.');
+    if(!lastOk)setMsg('<b>Couldn’t load live bus data.</b><br>The browser may be blocking the bustimes.org feed, or it may be down. ('+esc(e.message)+')<br><br>If this keeps happening, the fix is a small relay. Open ⚙ to change the data address once one is set up.');
     status('offline');
   }
 }
@@ -157,7 +168,7 @@ function render(note){
   for(const v of vehicles){
     const lat=+v.latitude,lon=+v.longitude;if(!lat||!lon)continue;
     if(v.last_gps_fix&&now-v.last_gps_fix>STALE)continue;
-    const k=kind(v);if(k==='tram'&&!cfg.trams)continue;
+    const k=kind(v);if(!cfg.trams&&!LOTHIAN.includes(v.op))continue;
     if(f.length&&!f.includes(String(v.service_name||'').toUpperCase()))continue;
     const d=dist(c[0],c[1],lat,lon);if(d>cfg.radius)continue;
     near.push({v,lat,lon,d,k});
@@ -167,7 +178,9 @@ function render(note){
   for(const n of near){
     const id=String(n.v.vehicle_id);seen.add(id);
     const label=esc(n.v.service_name||'?');
-    const html='<div class="bus '+n.k+'"><div class="arr" style="transform:rotate('+(+n.v.heading||0)+'deg)"></div><div class="pill">'+label+'</div></div>';
+    const col=/^#[0-9a-f]{3,6}$/i.test(n.v.colour)&&!LOTHIAN.includes(n.v.op)?n.v.colour:'';
+    const arrow=n.v.heading==null?'':'<div class="arr" style="transform:rotate('+(+n.v.heading)+'deg)"></div>';
+    const html='<div class="bus '+n.k+'">'+arrow+'<div class="pill"'+(col?' style="background:'+col+'"':'')+'>'+label+'</div></div>';
     const icon=L.divIcon({className:'bus-icon',html,iconSize:[46,30],iconAnchor:[23,15]});
     let m=markers.get(id);
     if(!m){m=L.marker([n.lat,n.lon],{icon}).addTo(map);markers.set(id,m)}
@@ -178,11 +191,11 @@ function render(note){
   if(lastOk){
     status(near.length+' within '+fmtD(cfg.radius));
     if(!near.length)setMsg((note?esc(note).replace(/&lt;(\/?)b&gt;/g,'<$1b>')+'<br><br>':'')+'No buses within '+fmtD(cfg.radius)+' right now. Try a wider distance in ⚙.');
-    else $('list').innerHTML=(note?'<li class="msg">'+note+'</li>':'')+near.slice(0,30).map((n,i)=>'<li><button data-i="'+esc(n.v.vehicle_id)+'"><div class="no '+n.k+'">'+esc(n.v.service_name||'?')+'</div><div><div class="dest">'+esc(n.v.destination||(n.k==='tram'?'Tram':'Route not known'))+'</div><div class="meta">Fleet '+esc(n.v.vehicle_id)+(n.v.speed?' · '+(+n.v.speed)+' mph':' · stopped')+(n.v.last_gps_fix?' · '+ago(now-n.v.last_gps_fix):'')+'</div></div><div class="dist">'+fmtD(n.d)+'</div></button></li>').join('');
+    else $('list').innerHTML=(note?'<li class="msg">'+note+'</li>':'')+near.slice(0,30).map((n,i)=>'<li><button data-i="'+esc(n.v.vehicle_id)+'"><div class="no '+n.k+'">'+esc(n.v.service_name||'?')+'</div><div><div class="dest">'+esc(n.v.destination||'Destination not known')+'</div><div class="meta">Fleet '+esc(n.v.fleet)+(n.v.last_gps_fix?' · '+ago(Math.max(0,now-n.v.last_gps_fix)):'')+'</div></div><div class="dist">'+fmtD(n.d)+'</div></button></li>').join('');
   }else if(note)setMsg(note);
 }
 function popup(n,now){
-  return '<b style="font-size:18px">'+esc(n.v.service_name||'Unknown route')+'</b><br>'+esc(n.v.destination||'')+'<br><span style="color:#777">'+fmtD(n.d)+' away · fleet '+esc(n.v.vehicle_id)+(n.v.last_gps_fix?' · '+ago(now-n.v.last_gps_fix):'')+'</span>';
+  return '<b style="font-size:18px">'+esc(n.v.service_name||'Unknown route')+'</b><br>'+esc(n.v.destination||'')+'<br><span style="color:#777">'+fmtD(n.d)+' away · fleet '+esc(n.v.fleet)+(n.v.reg?' ('+esc(n.v.reg)+')':'')+(n.v.last_gps_fix?' · '+ago(Math.max(0,now-n.v.last_gps_fix)):'')+'</span>';
 }
 
 $('list').addEventListener('click',e=>{const b=e.target.closest('button[data-i]');if(!b)return;const m=markers.get(b.dataset.i);if(m){map.setView(m.getLatLng(),17);m.openPopup();$('sheet').classList.add('min');$('grab').setAttribute('aria-expanded','false')}});
@@ -196,12 +209,12 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')dlg.classList.remove
 $('form').addEventListener('submit',e=>{
   e.preventDefault();
   cfg.radius=+$('radius').value;cfg.filter=$('filter').value.trim();cfg.trams=$('trams').checked;cfg.src=$('src').value.trim()||DEFAULT_SRC;
-  for(const k in cfg)save(k,cfg[k]);
+  save('radius',cfg.radius);save('filter',cfg.filter);save('others',cfg.trams);save('src',cfg.src);
   dlg.classList.remove('on');drawRing();lastOk=0;poll();
 });
-document.addEventListener('visibilitychange',()=>{if(document.hidden){clearInterval(timer);timer=null}else if(!timer){poll();timer=setInterval(poll,15000)}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){clearInterval(timer);timer=null}else if(!timer){poll();timer=setInterval(poll,20000)}});
 
-drawRing();locate();poll();timer=setInterval(poll,15000);
+drawRing();locate();poll();timer=setInterval(poll,20000);
 }
 </script>
 </body>
