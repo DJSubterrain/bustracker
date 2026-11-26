@@ -55,6 +55,14 @@ li button:hover{background:color-mix(in srgb,var(--red) 8%,transparent)}
 .bus .arr{position:absolute;left:50%;top:50%;width:0;height:0;margin-left:-6px;margin-top:-6px}
 .bus .arr::before{content:"";position:absolute;left:0;top:-22px;border:6px solid transparent;border-bottom:9px solid var(--red);filter:drop-shadow(0 -1px 0 #fff)}
 .bus.tram .arr::before{border-bottom-color:#0d6b55}
+.bus.sel .pill{box-shadow:0 0 0 3px #f5b800,0 2px 8px rgba(0,0,0,.4)}
+.rhead{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:12px;align-items:center;padding:6px 8px 10px;border-bottom:1px solid var(--line);margin-bottom:4px}
+.rhead .btn{display:inline-flex;width:auto;min-height:44px;min-width:44px;padding:0 14px;align-items:center;justify-content:center;grid-template-columns:none}
+.sub{font-size:13px;color:var(--mut);padding:6px 8px 2px}
+.stop{display:grid!important;grid-template-columns:18px minmax(0,1fr) auto!important;min-height:44px!important;padding:6px 8px!important}
+.dot{width:12px;height:12px;border-radius:50%;border:3px solid var(--red);background:var(--sheet)}
+.sname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stime{font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
 .me{width:18px;height:18px;border-radius:50%;background:#1a73e8;border:3px solid #fff;box-shadow:0 0 0 6px rgba(26,115,232,.25)}
 /* settings dialog */
 .dlg{position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:center}
@@ -67,8 +75,6 @@ select,input{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border-r
 .row{display:flex;gap:10px;justify-content:flex-end}
 .pri{background:var(--red);color:#fff}.sec{background:var(--line);color:var(--ink)}
 .leaflet-popup-content{font:15px/1.4 "Schibsted Grotesk",sans-serif}
-@media(prefers-reduced-motion:reduce){.leaflet-marker-icon{transition:none!important}}
-.leaflet-marker-icon.bus-icon{transition:transform 1.2s linear}
 </style>
 </head>
 <body>
@@ -116,10 +122,16 @@ const cfg={radius:snapR(+load('radius',805)||805),filter:load('filter',''),trams
 
 const map=L.map('map',{zoomControl:false,attributionControl:true}).setView(CITY,15);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap · Live data: bustimes.org'}).addTo(map);
-const markers=new Map();
+const markers=new Map();   // vehicle id -> Leaflet marker
+const motion=new Map();    // vehicle id -> {fix, speed, hdg, disp, key}
 let me=null,meMarker=null,ring=null,follow=true,vehicles=[],timer=null,lastOk=0,usingCity=false;
+let sel=null;              // selected bus: {id, trip, status, layer}
+const MAX_COAST=30;        // seconds to keep moving a bus forward past its last report
+const MAX_SPEED=22;        // m/s (about 50 mph) - ignore faster estimates as GPS noise
 
 const dist=(a,b,c,d)=>{const R=6371e3,r=x=>x*Math.PI/180,dl=r(c-a),dn=r(d-b);const h=Math.sin(dl/2)**2+Math.cos(r(a))*Math.cos(r(c))*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(h))};
+const bearing=(a,b,c,d)=>{const r=x=>x*Math.PI/180,y=Math.sin(r(d-b))*Math.cos(r(c)),x=Math.cos(r(a))*Math.sin(r(c))-Math.sin(r(a))*Math.cos(r(c))*Math.cos(r(d-b));return(Math.atan2(y,x)*180/Math.PI+360)%360};
+const project=(lat,lon,m,h)=>{const r=h*Math.PI/180;return[lat+m*Math.cos(r)/111320,lon+m*Math.sin(r)/(111320*Math.cos(lat*Math.PI/180))]};
 // UK style: yards for short distances, miles beyond about a fifth of a mile
 const fmtD=m=>{const yd=m*1.09361;if(yd<350)return Math.max(10,Math.round(yd/10)*10)+' yd';const mi=m/1609.344;
   return ({402:'¼ mile',805:'½ mile',1609:'1 mile',3219:'2 miles',4828:'3 miles'})[Math.round(m)]||(mi<10?mi.toFixed(1):Math.round(mi))+' mi'};
@@ -129,15 +141,20 @@ const opOf=u=>((String(u||'').match(/\/vehicles\/([a-z]+)-/)||[])[1]||'');
 // Turn a bustimes.org record into the shape the rest of the page uses
 const norm=r=>{const c=r.coordinates||[];const nm=String(r.vehicle?.name||'');return{
   vehicle_id:String(r.id),fleet:nm.split(' - ')[0]||nm,reg:nm.split(' - ')[1]||'',
-  latitude:c[1],longitude:c[0],heading:r.heading,destination:r.destination||'',
+  latitude:+c[1],longitude:+c[0],heading:r.heading,destination:r.destination||'',
   service_name:r.service?.line_name||'',op:opOf(r.vehicle?.url),colour:r.vehicle?.colour||'',
-  last_gps_fix:r.datetime?Date.parse(r.datetime)/1000:0}};
+  trip_id:r.trip_id||null,last_gps_fix:r.datetime?Date.parse(r.datetime)/1000:0}};
 const wanted=()=>cfg.filter.split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
+const apiBase=()=>{try{return new URL(cfg.src).origin}catch(e){return 'https://bustimes.org'}};
+// Stop times come as "HH:MM" or a full date-time; return a Date for today, or null
+const toDate=t=>{if(!t)return null;if(/T/.test(t)){const d=new Date(t);return isNaN(d)?null:d}
+  const m=String(t).match(/^(\d{1,2}):(\d{2})/);if(!m)return null;const d=new Date();d.setHours(+m[1]%24,+m[2],0,0);return d};
+const hhmm=d=>d?d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'';
 
 function status(t){$('status').textContent=t}
 function setMsg(html){$('list').innerHTML='<li class="msg">'+html+'</li>'}
-
 function centre(){return me||CITY}
+function openSheet(open){$('sheet').classList.toggle('min',!open);$('grab').setAttribute('aria-expanded',String(open))}
 
 function locate(){
   if(!('geolocation' in navigator)){useCity('This browser can’t share your location.');return}
@@ -149,7 +166,7 @@ function locate(){
     drawRing();
     if(follow){map.setView(me,map.getZoom()<14?15:map.getZoom());follow=false;poll()}
     render();
-  },e=>{useCity(e.code===1?'Location permission was refused. Allow it for this site in Chrome’s settings, then reload.':'Couldn’t get your location yet.')},{enableHighAccuracy:true,maximumAge:10000,timeout:20000});
+  },e=>{useCity(e.code===1?'Location permission was refused. Allow it in your phone’s settings, then reopen.':'Couldn’t get your location yet.')},{enableHighAccuracy:true,maximumAge:10000,timeout:20000});
 }
 function useCity(why){usingCity=true;$('sub').textContent='Showing city centre';drawRing();render(why)}
 function drawRing(){const c=centre();if(ring)ring.setLatLng(c).setRadius(cfg.radius);else ring=L.circle(c,{radius:cfg.radius,color:'#7b1e2b',weight:1.5,fillOpacity:.05,interactive:false}).addTo(map)}
@@ -162,67 +179,192 @@ async function poll(){
     if(!r.ok)throw new Error('HTTP '+r.status);
     const j=await r.json();
     vehicles=(Array.isArray(j)?j:[]).map(norm);
+    updateMotion();
     lastOk=Date.now();render();
+    if(sel)drawRoute();
   }catch(e){
     if(!lastOk)setMsg('<b>Couldn’t load live bus data.</b><br>The browser may be blocking the bustimes.org feed, or it may be down. ('+esc(e.message)+')<br><br>If this keeps happening, the fix is a small relay. Open ⚙ to change the data address once one is set up.');
     status('offline');
   }
 }
 
+// Work out each bus's speed and direction from its last two reported positions
+function updateMotion(){
+  for(const v of vehicles){
+    if(!v.latitude||!v.longitude)continue;
+    const fix={lat:v.latitude,lon:v.longitude,t:v.last_gps_fix||Date.now()/1000};
+    let m=motion.get(v.vehicle_id);
+    if(!m){motion.set(v.vehicle_id,{fix,speed:0,hdg:v.heading??0,disp:[fix.lat,fix.lon]});continue}
+    if(fix.t>m.fix.t){
+      const d=dist(m.fix.lat,m.fix.lon,fix.lat,fix.lon),dt=fix.t-m.fix.t;
+      if(dt>=5){
+        let s=d<8?0:Math.min(d/dt,MAX_SPEED);
+        m.speed=m.speed?0.5*m.speed+0.5*s:s;
+        if(s===0)m.speed=0;
+      }
+      m.hdg=v.heading!=null?+v.heading:(d>8?bearing(m.fix.lat,m.fix.lon,fix.lat,fix.lon):m.hdg);
+      m.fix=fix;
+    }else if(v.heading!=null)m.hdg=+v.heading;
+  }
+}
+// Where we think the bus is now: last report, carried forward at its speed and heading
+function target(m){
+  const coast=Math.min(Math.max(0,Date.now()/1000-m.fix.t),MAX_COAST);
+  return m.speed>0.5?project(m.fix.lat,m.fix.lon,m.speed*coast,m.hdg):[m.fix.lat,m.fix.lon];
+}
+function animate(){
+  for(const [id,mk] of markers){
+    const m=motion.get(id);if(!m)continue;
+    const t=target(m);
+    if(dist(m.disp[0],m.disp[1],t[0],t[1])>600)m.disp=t;   // big jump: snap, don't slide across town
+    else m.disp=[m.disp[0]+(t[0]-m.disp[0])*0.2,m.disp[1]+(t[1]-m.disp[1])*0.2];
+    mk.setLatLng(m.disp);
+    if(sel&&sel.id===id&&sel.head)sel.head.setLatLngs([m.disp,...sel.aheadPts]);
+  }
+}
+const reduced=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+setInterval(()=>{if(!document.hidden)animate()},reduced?2000:200);
+
 function render(note){
   const c=centre(),now=Date.now()/1000,f=wanted();
   const near=[];
   for(const v of vehicles){
-    const lat=+v.latitude,lon=+v.longitude;if(!lat||!lon)continue;
+    const lat=v.latitude,lon=v.longitude;if(!lat||!lon)continue;
     if(v.last_gps_fix&&now-v.last_gps_fix>STALE)continue;
     const k=kind(v);if(!cfg.trams&&!LOTHIAN.includes(v.op))continue;
     if(f.length&&!f.includes(String(v.service_name||'').toUpperCase()))continue;
-    const d=dist(c[0],c[1],lat,lon);if(d>cfg.radius)continue;
+    const d=dist(c[0],c[1],lat,lon);if(d>cfg.radius&&!(sel&&sel.id===v.vehicle_id))continue;
     near.push({v,lat,lon,d,k});
   }
   near.sort((a,b)=>a.d-b.d);
   const seen=new Set();
   for(const n of near){
-    const id=String(n.v.vehicle_id);seen.add(id);
-    const label=esc(n.v.service_name||'?');
+    const id=n.v.vehicle_id;seen.add(id);
+    const m=motion.get(id),hdg=m?m.hdg:n.v.heading;
     const col=/^#[0-9a-f]{3,6}$/i.test(n.v.colour)&&!LOTHIAN.includes(n.v.op)?n.v.colour:'';
-    const arrow=n.v.heading==null?'':'<div class="arr" style="transform:rotate('+(+n.v.heading)+'deg)"></div>';
-    const html='<div class="bus '+n.k+'">'+arrow+'<div class="pill"'+(col?' style="background:'+col+'"':'')+'>'+label+'</div></div>';
-    const icon=L.divIcon({className:'bus-icon',html,iconSize:[46,30],iconAnchor:[23,15]});
-    let m=markers.get(id);
-    if(!m){m=L.marker([n.lat,n.lon],{icon}).addTo(map);markers.set(id,m)}
-    else{m.setLatLng([n.lat,n.lon]);m.setIcon(icon)}
-    m.bindPopup(popup(n,now));
+    const isSel=sel&&sel.id===id;
+    const key=[n.v.service_name,Math.round(hdg??-1),col,n.k,isSel].join('|');
+    let mk=markers.get(id);
+    if(!mk){mk=L.marker(m?m.disp:[n.lat,n.lon],{icon:busIcon(n,hdg,col,isSel)}).addTo(map);mk.on('click',()=>select(id));markers.set(id,mk);mk._key=key}
+    else if(mk._key!==key){mk.setIcon(busIcon(n,hdg,col,isSel));mk._key=key}
+    mk.setZIndexOffset(isSel?900:0);
+    n.v._d=n.d;
   }
-  for(const [id,m] of markers)if(!seen.has(id)){map.removeLayer(m);markers.delete(id)}
+  for(const [id,mk] of markers)if(!seen.has(id)){map.removeLayer(mk);markers.delete(id)}
+  for(const id of [...motion.keys()])if(!seen.has(id)&&!vehicles.some(v=>v.vehicle_id===id))motion.delete(id);
+  if(sel){renderPanel();return}
   if(lastOk){
-    status(near.length+' within '+fmtD(cfg.radius));
-    if(!near.length)setMsg((note?esc(note).replace(/&lt;(\/?)b&gt;/g,'<$1b>')+'<br><br>':'')+'No buses within '+fmtD(cfg.radius)+' right now. Try a wider distance in ⚙.');
-    else $('list').innerHTML=(note?'<li class="msg">'+note+'</li>':'')+near.slice(0,30).map((n,i)=>'<li><button data-i="'+esc(n.v.vehicle_id)+'"><div class="no '+n.k+'">'+esc(n.v.service_name||'?')+'</div><div><div class="dest">'+esc(n.v.destination||'Destination not known')+'</div><div class="meta">Fleet '+esc(n.v.fleet)+(n.v.last_gps_fix?' · '+ago(Math.max(0,now-n.v.last_gps_fix)):'')+'</div></div><div class="dist">'+fmtD(n.d)+'</div></button></li>').join('');
+    const list=near.filter(n=>n.d<=cfg.radius);
+    status(list.length+' within '+fmtD(cfg.radius));
+    if(!list.length)setMsg((note?esc(note).replace(/&lt;(\/?)b&gt;/g,'<$1b>')+'<br><br>':'')+'No buses within '+fmtD(cfg.radius)+' right now. Try a wider distance in ⚙.');
+    else $('list').innerHTML=(note?'<li class="msg">'+note+'</li>':'')+list.slice(0,30).map(n=>'<li><button data-i="'+esc(n.v.vehicle_id)+'"><div class="no '+n.k+'">'+esc(n.v.service_name||'?')+'</div><div><div class="dest">'+esc(n.v.destination||'Destination not known')+'</div><div class="meta">Fleet '+esc(n.v.fleet)+(n.v.last_gps_fix?' · '+ago(Math.max(0,now-n.v.last_gps_fix)):'')+'</div></div><div class="dist">'+fmtD(n.d)+'</div></button></li>').join('');
   }else if(note)setMsg(note);
 }
-function popup(n,now){
-  return '<b style="font-size:18px">'+esc(n.v.service_name||'Unknown route')+'</b><br>'+esc(n.v.destination||'')+'<br><span style="color:#777">'+fmtD(n.d)+' away · fleet '+esc(n.v.fleet)+(n.v.reg?' ('+esc(n.v.reg)+')':'')+(n.v.last_gps_fix?' · '+ago(Math.max(0,now-n.v.last_gps_fix)):'')+'</span>';
+function busIcon(n,hdg,col,isSel){
+  const arrow=hdg==null?'':'<div class="arr" style="transform:rotate('+(+hdg)+'deg)"></div>';
+  const html='<div class="bus '+n.k+(isSel?' sel':'')+'">'+arrow+'<div class="pill"'+(col?' style="background:'+col+'"':'')+'>'+esc(n.v.service_name||'?')+'</div></div>';
+  return L.divIcon({className:'bus-icon',html,iconSize:[46,30],iconAnchor:[23,15]});
 }
 
-$('list').addEventListener('click',e=>{const b=e.target.closest('button[data-i]');if(!b)return;const m=markers.get(b.dataset.i);if(m){map.setView(m.getLatLng(),17);m.openPopup();$('sheet').classList.add('min');$('grab').setAttribute('aria-expanded','false')}});
-$('grab').addEventListener('click',()=>{const s=$('sheet');s.classList.toggle('min');$('grab').setAttribute('aria-expanded',String(!s.classList.contains('min')))});
+// ---------- Selected bus: route line and upcoming stops ----------
+async function select(id){
+  if(sel&&sel.id===id){deselect();return}
+  deselect(true);
+  const v=vehicles.find(x=>x.vehicle_id===id);if(!v)return;
+  sel={id,trip:null,status:v.trip_id?'loading':'none',layer:L.layerGroup().addTo(map),aheadPts:[]};
+  const mk=markers.get(id);if(mk)map.setView(mk.getLatLng(),Math.max(map.getZoom(),16));
+  openSheet(true);render();
+  if(!v.trip_id)return;
+  try{
+    const r=await fetch(apiBase()+'/api/trips/'+encodeURIComponent(v.trip_id)+'.json');
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const trip=await r.json();
+    if(!sel||sel.id!==id)return;
+    sel.trip=trip;sel.status=Array.isArray(trip.times)&&trip.times.length?'ok':'none';
+  }catch(e){if(sel&&sel.id===id)sel.status='error'}
+  if(sel&&sel.id===id){drawRoute();render()}
+}
+function deselect(quiet){
+  if(sel){map.removeLayer(sel.layer)}
+  sel=null;
+  if(!quiet)render();
+}
+// Build one line from the trip's stop-to-stop road paths; remember where each stop falls on it
+function buildPath(times){
+  const pts=[],stopAt=[];
+  for(const t of times){
+    const loc=t.stop&&t.stop.location;
+    if(Array.isArray(t.track)&&t.track.length&&pts.length)for(const c of t.track)pts.push([+c[1],+c[0]]);
+    if(Array.isArray(loc)&&loc.length===2){pts.push([+loc[1],+loc[0]]);stopAt.push(pts.length-1)}
+    else stopAt.push(pts.length?pts.length-1:-1);
+  }
+  return{pts,stopAt};
+}
+function drawRoute(){
+  if(!sel)return;
+  sel.layer.clearLayers();sel.head=null;sel.aheadPts=[];
+  if(sel.status!=='ok')return;
+  const times=sel.trip.times,{pts,stopAt}=buildPath(times);if(pts.length<2)return;
+  const m=motion.get(sel.id);const bus=m?m.disp:pts[0];
+  // Only look for the bus on the part of the route timetabled from 15 minutes ago,
+  // so routes that double back on themselves don't confuse it
+  const now=Date.now();let from=0;
+  for(let i=0;i<times.length;i++){const d=toDate(times[i].aimed_departure_time||times[i].aimed_arrival_time);if(d&&d.getTime()>=now-15*60e3){from=Math.max(0,stopAt[Math.max(0,i-1)]);break}}
+  let k=from,best=Infinity;
+  for(let i=from;i<pts.length;i++){const d=dist(bus[0],bus[1],pts[i][0],pts[i][1]);if(d<best){best=d;k=i}}
+  sel.split=k;
+  L.polyline(pts.slice(0,k+1),{color:'#8a7f80',weight:4,opacity:.45,interactive:false}).addTo(sel.layer);
+  sel.aheadPts=pts.slice(k+1);
+  sel.head=L.polyline([bus,...sel.aheadPts],{color:'#7b1e2b',weight:5,dashArray:'1 10',lineCap:'round',interactive:false}).addTo(sel.layer);
+  times.forEach((t,i)=>{
+    const loc=t.stop&&t.stop.location;if(!Array.isArray(loc))return;
+    const ahead=stopAt[i]>k,when=hhmm(toDate(t.aimed_departure_time||t.aimed_arrival_time));
+    L.circleMarker([+loc[1],+loc[0]],{radius:ahead?6:4,color:ahead?'#7b1e2b':'#8a7f80',weight:2,fillColor:'#fff',fillOpacity:1,opacity:ahead?1:.6})
+      .bindTooltip(esc(t.stop.name)+(when?' · '+when:''),{direction:'top',offset:[0,-6]}).addTo(sel.layer);
+  });
+}
+function renderPanel(){
+  const v=vehicles.find(x=>x.vehicle_id===sel.id);
+  const head='<li class="rhead"><div class="no">'+esc(v?.service_name||'?')+'</div><div><div class="dest">'+esc(v?.destination||sel.trip?.headsign||'Destination not known')+'</div><div class="meta">Fleet '+esc(v?.fleet||'')+(v?.last_gps_fix?' · seen '+ago(Math.max(0,Date.now()/1000-v.last_gps_fix)):'')+'</div></div><button class="btn sec" id="close" aria-label="Back to nearest buses">✕</button></li>';
+  let body='';
+  if(!v)body='<li class="msg">This bus has left the area or stopped reporting.</li>';
+  else if(sel.status==='loading')body='<li class="msg">Loading route…</li>';
+  else if(sel.status==='none')body='<li class="msg">No timetabled route is available for this bus.</li>';
+  else if(sel.status==='error')body='<li class="msg">Couldn’t load the route for this bus.</li>';
+  else{
+    const times=sel.trip.times,{stopAt}=buildPath(times);
+    const next=times.map((t,i)=>({t,i})).filter(o=>stopAt[o.i]>(sel.split??-1)).slice(0,15);
+    body=next.length?next.map(o=>'<li><button class="stop" data-s="'+o.i+'"><span class="dot"></span><span class="sname">'+esc(o.t.stop?.name||'Stop')+'</span><span class="stime">'+esc(hhmm(toDate(o.t.aimed_departure_time||o.t.aimed_arrival_time)))+'</span></button></li>').join('')
+      :'<li class="msg">This bus is at the end of its route.</li>';
+    if(next.length)body='<li class="sub">Next stops · timetabled times</li>'+body;
+  }
+  status('Selected bus');
+  $('list').innerHTML=head+body;
+}
+
+$('list').addEventListener('click',e=>{
+  if(e.target.closest('#close')){deselect();return}
+  const s=e.target.closest('button[data-s]');
+  if(s&&sel&&sel.trip){const loc=sel.trip.times[+s.dataset.s]?.stop?.location;if(Array.isArray(loc))map.setView([+loc[1],+loc[0]],17);return}
+  const b=e.target.closest('button[data-i]');if(b)select(b.dataset.i);
+});
+$('grab').addEventListener('click',()=>openSheet($('sheet').classList.contains('min')));
 $('locate').addEventListener('click',()=>{if(me)map.setView(me,16);else{follow=true;locate()}});
 const dlg=$('dlg');
 $('cog').addEventListener('click',()=>{$('radius').value=String(cfg.radius);$('filter').value=cfg.filter;$('trams').checked=cfg.trams;$('src').value=cfg.src;dlg.classList.add('on');$('radius').focus()});
 $('cancel').addEventListener('click',()=>dlg.classList.remove('on'));
 dlg.addEventListener('click',e=>{if(e.target===dlg)dlg.classList.remove('on')});
-document.addEventListener('keydown',e=>{if(e.key==='Escape')dlg.classList.remove('on')});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){dlg.classList.remove('on');if(sel)deselect()}});
 $('form').addEventListener('submit',e=>{
   e.preventDefault();
   cfg.radius=+$('radius').value;cfg.filter=$('filter').value.trim();cfg.trams=$('trams').checked;cfg.src=$('src').value.trim()||DEFAULT_SRC;
   save('radius',cfg.radius);save('filter',cfg.filter);save('others',cfg.trams);save('src',cfg.src);
   dlg.classList.remove('on');drawRing();lastOk=0;poll();
 });
-document.addEventListener('visibilitychange',()=>{if(document.hidden){clearInterval(timer);timer=null}else if(!timer){poll();timer=setInterval(poll,20000)}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){clearInterval(timer);timer=null}else if(!timer){poll();timer=setInterval(poll,15000)}});
 
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
-drawRing();locate();poll();timer=setInterval(poll,20000);
+drawRing();locate();poll();timer=setInterval(poll,15000);
 }
 </script>
 </body>
