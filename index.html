@@ -123,15 +123,20 @@ const cfg={radius:snapR(+load('radius',805)||805),filter:load('filter',''),trams
 const map=L.map('map',{zoomControl:false,attributionControl:true}).setView(CITY,15);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap · Live data: bustimes.org'}).addTo(map);
 const markers=new Map();   // vehicle id -> Leaflet marker
-const motion=new Map();    // vehicle id -> {fix, speed, hdg, disp, key}
+const motion=new Map();    // vehicle id -> movement state (see updateMotion)
+const trips=new Map();     // trip id -> {status, trip, path}
 let me=null,meMarker=null,ring=null,follow=true,vehicles=[],timer=null,lastOk=0,usingCity=false;
-let sel=null;              // selected bus: {id, trip, status, layer}
-const MAX_COAST=30;        // seconds to keep moving a bus forward past its last report
-const MAX_SPEED=22;        // m/s (about 50 mph) - ignore faster estimates as GPS noise
+let sel=null;              // selected bus: {id, layer, behind, ahead}
+const POLL=10000;          // ask for new positions every 10 seconds
+const MAX_AHEAD=180;       // never move a bus more than 3 minutes past its last report
+const MAX_SPEED=20;        // m/s (about 45 mph)
+const DEFAULT_SPEED=5;     // m/s (about 11 mph): a typical city bus average including stops
+const OFF_ROUTE=120;       // metres: further than this from its route = diversion, move freely
 
 const dist=(a,b,c,d)=>{const R=6371e3,r=x=>x*Math.PI/180,dl=r(c-a),dn=r(d-b);const h=Math.sin(dl/2)**2+Math.cos(r(a))*Math.cos(r(c))*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(h))};
 const bearing=(a,b,c,d)=>{const r=x=>x*Math.PI/180,y=Math.sin(r(d-b))*Math.cos(r(c)),x=Math.cos(r(a))*Math.sin(r(c))-Math.sin(r(a))*Math.cos(r(c))*Math.cos(r(d-b));return(Math.atan2(y,x)*180/Math.PI+360)%360};
 const project=(lat,lon,m,h)=>{const r=h*Math.PI/180;return[lat+m*Math.cos(r)/111320,lon+m*Math.sin(r)/(111320*Math.cos(lat*Math.PI/180))]};
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 // UK style: yards for short distances, miles beyond about a fifth of a mile
 const fmtD=m=>{const yd=m*1.09361;if(yd<350)return Math.max(10,Math.round(yd/10)*10)+' yd';const mi=m/1609.344;
   return ({402:'¼ mile',805:'½ mile',1609:'1 mile',3219:'2 miles',4828:'3 miles'})[Math.round(m)]||(mi<10?mi.toFixed(1):Math.round(mi))+' mi'};
@@ -149,6 +154,7 @@ const apiBase=()=>{try{return new URL(cfg.src).origin}catch(e){return 'https://b
 // Stop times come as "HH:MM" or a full date-time; return a Date for today, or null
 const toDate=t=>{if(!t)return null;if(/T/.test(t)){const d=new Date(t);return isNaN(d)?null:d}
   const m=String(t).match(/^(\d{1,2}):(\d{2})/);if(!m)return null;const d=new Date();d.setHours(+m[1]%24,+m[2],0,0);return d};
+const stopTime=t=>toDate(t.aimed_departure_time||t.aimed_arrival_time);
 const hhmm=d=>d?d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}):'';
 
 function status(t){$('status').textContent=t}
@@ -173,7 +179,7 @@ function drawRing(){const c=centre();if(ring)ring.setLatLng(c).setRadius(cfg.rad
 
 async function poll(){
   try{
-    const c=centre(),dLat=cfg.radius/111320*1.1,dLon=dLat/Math.cos(c[0]*Math.PI/180);
+    const c=centre(),dLat=cfg.radius/111320*1.3,dLon=dLat/Math.cos(c[0]*Math.PI/180);
     const q='ymax='+(c[0]+dLat).toFixed(5)+'&xmax='+(c[1]+dLon).toFixed(5)+'&ymin='+(c[0]-dLat).toFixed(5)+'&xmin='+(c[1]-dLon).toFixed(5);
     const r=await fetch(cfg.src+(cfg.src.includes('?')?'&':'?')+q,{cache:'no-store'});
     if(!r.ok)throw new Error('HTTP '+r.status);
@@ -181,49 +187,144 @@ async function poll(){
     vehicles=(Array.isArray(j)?j:[]).map(norm);
     updateMotion();
     lastOk=Date.now();render();
-    if(sel)drawRoute();
   }catch(e){
     if(!lastOk)setMsg('<b>Couldn’t load live bus data.</b><br>The browser may be blocking the bustimes.org feed, or it may be down. ('+esc(e.message)+')<br><br>If this keeps happening, the fix is a small relay. Open ⚙ to change the data address once one is set up.');
     status('offline');
   }
 }
 
-// Work out each bus's speed and direction from its last two reported positions
+// ---------- Routes: fetched once per journey, used for the line and to move buses along roads ----------
+const tripQueue=[];let tripBusy=0;
+function ensureTrip(id){
+  if(!id||trips.has(id))return;
+  trips.set(id,{status:'loading'});tripQueue.push(id);pumpTrips();
+}
+async function pumpTrips(){
+  while(tripBusy<2&&tripQueue.length){
+    const id=tripQueue.shift();tripBusy++;
+    (async()=>{
+      const t=trips.get(id);
+      try{
+        const r=await fetch(apiBase()+'/api/trips/'+encodeURIComponent(id)+'.json');
+        if(!r.ok)throw new Error('HTTP '+r.status);
+        const trip=await r.json();
+        const path=buildPath(trip.times||[]);
+        Object.assign(t,{trip,path,status:path.pts.length>1?'ok':'none'});
+      }catch(e){t.status='error'}
+      tripBusy--;
+      if(t.status==='ok')for(const [vid,m] of motion)if(m.trip===id)snapToRoute(m);
+      if(sel)render();
+      pumpTrips();
+    })();
+  }
+}
+// One line from the trip's stop-to-stop road paths, with distance along it in metres
+function buildPath(times){
+  const pts=[],stopIdx=[];
+  for(const t of times){
+    const loc=t.stop&&t.stop.location;
+    if(Array.isArray(t.track)&&t.track.length&&pts.length)for(const c of t.track)pts.push([+c[1],+c[0]]);
+    if(Array.isArray(loc)&&loc.length===2){pts.push([+loc[1],+loc[0]]);stopIdx.push(pts.length-1)}
+    else stopIdx.push(pts.length?pts.length-1:0);
+  }
+  const cum=[0];for(let i=1;i<pts.length;i++)cum.push(cum[i-1]+dist(pts[i-1][0],pts[i-1][1],pts[i][0],pts[i][1]));
+  return{pts,cum,len:cum[cum.length-1]||0,stopS:stopIdx.map(i=>cum[i]||0),times};
+}
+// Nearest point on the route to a position, searching only between distances lo..hi
+function locateOn(path,lat,lon,lo,hi){
+  const kx=111320*Math.cos(lat*Math.PI/180),ky=111320;let best=null;
+  for(let i=1;i<path.pts.length;i++){
+    if(path.cum[i]<lo||path.cum[i-1]>hi)continue;
+    const a=path.pts[i-1],b=path.pts[i];
+    const ax=(a[1]-lon)*kx,ay=(a[0]-lat)*ky,bx=(b[1]-lon)*kx,by=(b[0]-lat)*ky;
+    const dx=bx-ax,dy=by-ay,l2=dx*dx+dy*dy;const t=l2?clamp(-(ax*dx+ay*dy)/l2,0,1):0;
+    const px=ax+t*dx,py=ay+t*dy,d=Math.hypot(px,py);
+    if(!best||d<best.d)best={d,s:path.cum[i-1]+t*(path.cum[i]-path.cum[i-1])};
+  }
+  return best;
+}
+function pointAt(path,s){
+  s=clamp(s,0,path.len);let lo=1,hi=path.cum.length-1;
+  while(lo<hi){const mid=(lo+hi)>>1;if(path.cum[mid]<s)lo=mid+1;else hi=mid}
+  const a=path.pts[lo-1],b=path.pts[lo],seg=path.cum[lo]-path.cum[lo-1]||1,t=(s-path.cum[lo-1])/seg;
+  return{ll:[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t],hdg:bearing(a[0],a[1],b[0],b[1]),i:lo};
+}
+// Speed from the timetable: distance to the next stop over the time until it's due there
+function timetableSpeed(path,s){
+  const now=Date.now();
+  for(let i=0;i<path.stopS.length;i++){
+    if(path.stopS[i]<=s+30)continue;
+    const d=stopTime(path.times[i]);if(!d)break;
+    const secs=(d.getTime()-now)/1000;
+    return secs>30?clamp((path.stopS[i]-s)/secs,2,12):6;   // running late: assume it's getting a move on
+  }
+  return DEFAULT_SPEED;
+}
+// Put a bus's last report onto its route, if we have the route and it's close enough
+function snapToRoute(m){
+  const t=trips.get(m.trip);if(!t||t.status!=='ok')return;
+  const p=t.path;let lo=0,hi=p.len;
+  if(m.sFix!=null){lo=m.sFix-300;hi=m.sFix+4000}
+  else{ // first time: search the stretch timetabled from 15 minutes ago, so loops don't confuse it
+    const now=Date.now();for(let i=0;i<p.times.length;i++){const d=stopTime(p.times[i]);if(d&&d.getTime()>=now-15*60e3){lo=p.stopS[Math.max(0,i-1)];break}}
+  }
+  const hit=locateOn(p,m.fix.lat,m.fix.lon,lo,hi);
+  if(!hit||hit.d>OFF_ROUTE){m.mode='free';return}
+  if(m.mode==='route'&&m.sFix!=null&&m.fixT0&&m.fix.t-m.fixT0>=5){
+    const v=clamp((hit.s-m.sFix)/(m.fix.t-m.fixT0),0,MAX_SPEED);
+    m.speed=m.speedKnown?0.6*v+0.4*m.speed:v;m.speedKnown=true;
+  }else if(!m.speedKnown)m.speed=timetableSpeed(p,hit.s);
+  if(m.mode!=='route'||m.dispS==null){m.dispS=hit.s}
+  m.mode='route';m.sFix=hit.s;m.fixT0=m.fix.t;m.path=p;
+}
+
+// ---------- Movement ----------
+// Each report: work out where along its route the bus was, and how fast it's going.
 function updateMotion(){
   for(const v of vehicles){
     if(!v.latitude||!v.longitude)continue;
     const fix={lat:v.latitude,lon:v.longitude,t:v.last_gps_fix||Date.now()/1000};
     let m=motion.get(v.vehicle_id);
-    if(!m){motion.set(v.vehicle_id,{fix,speed:0,hdg:v.heading??0,disp:[fix.lat,fix.lon]});continue}
-    if(fix.t>m.fix.t){
-      const d=dist(m.fix.lat,m.fix.lon,fix.lat,fix.lon),dt=fix.t-m.fix.t;
-      if(dt>=5){
-        let s=d<8?0:Math.min(d/dt,MAX_SPEED);
-        m.speed=m.speed?0.5*m.speed+0.5*s:s;
-        if(s===0)m.speed=0;
-      }
-      m.hdg=v.heading!=null?+v.heading:(d>8?bearing(m.fix.lat,m.fix.lon,fix.lat,fix.lon):m.hdg);
+    if(!m){m={fix,trip:v.trip_id,mode:'free',speed:0,speedKnown:false,hdg:v.heading??null,disp:[fix.lat,fix.lon],sFix:null,dispS:null};motion.set(v.vehicle_id,m)}
+    else if(fix.t>m.fix.t){
+      const prev=m.fix,d=dist(prev.lat,prev.lon,fix.lat,fix.lon),dt=fix.t-prev.t;
+      if(m.trip!==v.trip_id){m.trip=v.trip_id;m.sFix=null;m.dispS=null;m.mode='free';m.speedKnown=false}
+      if(m.mode==='free'&&dt>=5){const sp=d<8?0:clamp(d/dt,0,MAX_SPEED);m.speed=m.speedKnown?0.6*sp+0.4*m.speed:sp;m.speedKnown=true}
+      if(d>8)m.freeHdg=v.heading!=null?+v.heading:bearing(prev.lat,prev.lon,fix.lat,fix.lon);
       m.fix=fix;
-    }else if(v.heading!=null)m.hdg=+v.heading;
+    }else continue;
+    if(v.heading!=null)m.freeHdg=+v.heading;
+    snapToRoute(m);
   }
 }
-// Where we think the bus is now: last report, carried forward at its speed and heading
-function target(m){
-  const coast=Math.min(Math.max(0,Date.now()/1000-m.fix.t),MAX_COAST);
-  return m.speed>0.5?project(m.fix.lat,m.fix.lon,m.speed*coast,m.hdg):[m.fix.lat,m.fix.lon];
-}
+// Every frame: move each bus towards where it should be by now, and keep going
 function animate(){
+  const now=Date.now()/1000;
   for(const [id,mk] of markers){
     const m=motion.get(id);if(!m)continue;
-    const t=target(m);
-    if(dist(m.disp[0],m.disp[1],t[0],t[1])>600)m.disp=t;   // big jump: snap, don't slide across town
-    else m.disp=[m.disp[0]+(t[0]-m.disp[0])*0.2,m.disp[1]+(t[1]-m.disp[1])*0.2];
+    const age=clamp(now-m.fix.t,0,MAX_AHEAD);
+    if(m.mode==='route'&&m.path){
+      const tgt=Math.min(m.sFix+m.speed*age,m.path.len);
+      const diff=tgt-m.dispS;
+      if(Math.abs(diff)>1500)m.dispS=tgt;                       // way off: jump
+      else if(diff>=0)m.dispS+=diff*0.12;                       // catch up and keep moving
+      else if(diff<-80)m.dispS+=diff*0.08;                      // got ahead of the real bus: slide back
+      // small overshoot: wait for the bus rather than reversing
+      const pt=pointAt(m.path,m.dispS);m.disp=pt.ll;m.hdg=pt.hdg;
+    }else{
+      const t=m.speedKnown&&m.speed>0.5&&m.freeHdg!=null?project(m.fix.lat,m.fix.lon,m.speed*Math.min(age,60),m.freeHdg):[m.fix.lat,m.fix.lon];
+      if(dist(m.disp[0],m.disp[1],t[0],t[1])>600)m.disp=t;
+      else m.disp=[m.disp[0]+(t[0]-m.disp[0])*0.12,m.disp[1]+(t[1]-m.disp[1])*0.12];
+      m.hdg=m.freeHdg;
+    }
     mk.setLatLng(m.disp);
-    if(sel&&sel.id===id&&sel.head)sel.head.setLatLngs([m.disp,...sel.aheadPts]);
+    const el=mk.getElement(),arr=el&&el.querySelector('.arr');
+    if(arr){arr.style.display=m.hdg==null?'none':'';if(m.hdg!=null)arr.style.transform='rotate('+m.hdg.toFixed(0)+'deg)'}
   }
+  if(sel)updateRouteLine();
 }
 const reduced=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
-setInterval(()=>{if(!document.hidden)animate()},reduced?2000:200);
+setInterval(()=>{if(!document.hidden)animate()},reduced?2000:150);
 
 function render(note){
   const c=centre(),now=Date.now()/1000,f=wanted();
@@ -233,25 +334,25 @@ function render(note){
     if(v.last_gps_fix&&now-v.last_gps_fix>STALE)continue;
     const k=kind(v);if(!cfg.trams&&!LOTHIAN.includes(v.op))continue;
     if(f.length&&!f.includes(String(v.service_name||'').toUpperCase()))continue;
-    const d=dist(c[0],c[1],lat,lon);if(d>cfg.radius&&!(sel&&sel.id===v.vehicle_id))continue;
-    near.push({v,lat,lon,d,k});
+    const m=motion.get(v.vehicle_id),pos=m?m.disp:[lat,lon];
+    const d=dist(c[0],c[1],pos[0],pos[1]);if(d>cfg.radius*1.15&&!(sel&&sel.id===v.vehicle_id))continue;
+    near.push({v,d,k});
   }
   near.sort((a,b)=>a.d-b.d);
   const seen=new Set();
   for(const n of near){
-    const id=n.v.vehicle_id;seen.add(id);
-    const m=motion.get(id),hdg=m?m.hdg:n.v.heading;
+    const id=n.v.vehicle_id;seen.add(id);ensureTrip(n.v.trip_id);
+    const m=motion.get(id);
     const col=/^#[0-9a-f]{3,6}$/i.test(n.v.colour)&&!LOTHIAN.includes(n.v.op)?n.v.colour:'';
     const isSel=sel&&sel.id===id;
-    const key=[n.v.service_name,Math.round(hdg??-1),col,n.k,isSel].join('|');
+    const key=[n.v.service_name,col,n.k,isSel].join('|');
     let mk=markers.get(id);
-    if(!mk){mk=L.marker(m?m.disp:[n.lat,n.lon],{icon:busIcon(n,hdg,col,isSel)}).addTo(map);mk.on('click',()=>select(id));markers.set(id,mk);mk._key=key}
-    else if(mk._key!==key){mk.setIcon(busIcon(n,hdg,col,isSel));mk._key=key}
+    if(!mk){mk=L.marker(m?m.disp:[n.v.latitude,n.v.longitude],{icon:busIcon(n,col,isSel)}).addTo(map);mk.on('click',()=>select(id));markers.set(id,mk);mk._key=key}
+    else if(mk._key!==key){mk.setIcon(busIcon(n,col,isSel));mk._key=key}
     mk.setZIndexOffset(isSel?900:0);
-    n.v._d=n.d;
   }
   for(const [id,mk] of markers)if(!seen.has(id)){map.removeLayer(mk);markers.delete(id)}
-  for(const id of [...motion.keys()])if(!seen.has(id)&&!vehicles.some(v=>v.vehicle_id===id))motion.delete(id);
+  for(const id of [...motion.keys()])if(!vehicles.some(v=>v.vehicle_id===id))motion.delete(id);
   if(sel){renderPanel();return}
   if(lastOk){
     const list=near.filter(n=>n.d<=cfg.radius);
@@ -260,83 +361,64 @@ function render(note){
     else $('list').innerHTML=(note?'<li class="msg">'+note+'</li>':'')+list.slice(0,30).map(n=>'<li><button data-i="'+esc(n.v.vehicle_id)+'"><div class="no '+n.k+'">'+esc(n.v.service_name||'?')+'</div><div><div class="dest">'+esc(n.v.destination||'Destination not known')+'</div><div class="meta">Fleet '+esc(n.v.fleet)+(n.v.last_gps_fix?' · '+ago(Math.max(0,now-n.v.last_gps_fix)):'')+'</div></div><div class="dist">'+fmtD(n.d)+'</div></button></li>').join('');
   }else if(note)setMsg(note);
 }
-function busIcon(n,hdg,col,isSel){
-  const arrow=hdg==null?'':'<div class="arr" style="transform:rotate('+(+hdg)+'deg)"></div>';
-  const html='<div class="bus '+n.k+(isSel?' sel':'')+'">'+arrow+'<div class="pill"'+(col?' style="background:'+col+'"':'')+'>'+esc(n.v.service_name||'?')+'</div></div>';
+function busIcon(n,col,isSel){
+  const html='<div class="bus '+n.k+(isSel?' sel':'')+'"><div class="arr" style="display:none"></div><div class="pill"'+(col?' style="background:'+col+'"':'')+'>'+esc(n.v.service_name||'?')+'</div></div>';
   return L.divIcon({className:'bus-icon',html,iconSize:[46,30],iconAnchor:[23,15]});
 }
 
 // ---------- Selected bus: route line and upcoming stops ----------
-async function select(id){
+function select(id){
   if(sel&&sel.id===id){deselect();return}
   deselect(true);
   const v=vehicles.find(x=>x.vehicle_id===id);if(!v)return;
-  sel={id,trip:null,status:v.trip_id?'loading':'none',layer:L.layerGroup().addTo(map),aheadPts:[]};
+  sel={id,layer:L.layerGroup().addTo(map),drawn:null};
+  ensureTrip(v.trip_id);
   const mk=markers.get(id);if(mk)map.setView(mk.getLatLng(),Math.max(map.getZoom(),16));
   openSheet(true);render();
-  if(!v.trip_id)return;
-  try{
-    const r=await fetch(apiBase()+'/api/trips/'+encodeURIComponent(v.trip_id)+'.json');
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    const trip=await r.json();
-    if(!sel||sel.id!==id)return;
-    sel.trip=trip;sel.status=Array.isArray(trip.times)&&trip.times.length?'ok':'none';
-  }catch(e){if(sel&&sel.id===id)sel.status='error'}
-  if(sel&&sel.id===id){drawRoute();render()}
 }
-function deselect(quiet){
-  if(sel){map.removeLayer(sel.layer)}
-  sel=null;
-  if(!quiet)render();
+function deselect(quiet){if(sel)map.removeLayer(sel.layer);sel=null;if(!quiet)render()}
+function selTrip(){const v=vehicles.find(x=>x.vehicle_id===sel.id);return v&&v.trip_id?trips.get(v.trip_id):null}
+// Where the selected bus is along its route right now (moving), or best guess if it's off-route
+function selS(t){
+  const m=motion.get(sel.id);
+  if(m&&m.mode==='route'&&m.path===t.path)return m.dispS;
+  const pos=m?m.disp:null;if(!pos)return 0;
+  const hit=locateOn(t.path,pos[0],pos[1],0,t.path.len);return hit?hit.s:0;
 }
-// Build one line from the trip's stop-to-stop road paths; remember where each stop falls on it
-function buildPath(times){
-  const pts=[],stopAt=[];
-  for(const t of times){
-    const loc=t.stop&&t.stop.location;
-    if(Array.isArray(t.track)&&t.track.length&&pts.length)for(const c of t.track)pts.push([+c[1],+c[0]]);
-    if(Array.isArray(loc)&&loc.length===2){pts.push([+loc[1],+loc[0]]);stopAt.push(pts.length-1)}
-    else stopAt.push(pts.length?pts.length-1:-1);
+function updateRouteLine(){
+  const t=selTrip();
+  if(!t||t.status!=='ok'){if(sel.drawn){sel.layer.clearLayers();sel.drawn=null}return}
+  const p=t.path,s=selS(t),pt=pointAt(p,s),m=motion.get(sel.id);
+  const busPos=m?m.disp:pt.ll;
+  if(sel.drawn!==p){
+    sel.layer.clearLayers();sel.drawn=p;
+    sel.behind=L.polyline([],{color:'#8a7f80',weight:4,opacity:.45,interactive:false}).addTo(sel.layer);
+    sel.ahead=L.polyline([],{color:'#7b1e2b',weight:5,dashArray:'1 10',lineCap:'round',interactive:false}).addTo(sel.layer);
+    sel.stops=p.times.map((tm,i)=>{const loc=tm.stop&&tm.stop.location;if(!Array.isArray(loc))return null;
+      return L.circleMarker([+loc[1],+loc[0]],{radius:5,weight:2,fillColor:'#fff',fillOpacity:1})
+        .bindTooltip(esc(tm.stop.name)+(stopTime(tm)?' · '+hhmm(stopTime(tm)):''),{direction:'top',offset:[0,-6]}).addTo(sel.layer)});
   }
-  return{pts,stopAt};
-}
-function drawRoute(){
-  if(!sel)return;
-  sel.layer.clearLayers();sel.head=null;sel.aheadPts=[];
-  if(sel.status!=='ok')return;
-  const times=sel.trip.times,{pts,stopAt}=buildPath(times);if(pts.length<2)return;
-  const m=motion.get(sel.id);const bus=m?m.disp:pts[0];
-  // Only look for the bus on the part of the route timetabled from 15 minutes ago,
-  // so routes that double back on themselves don't confuse it
-  const now=Date.now();let from=0;
-  for(let i=0;i<times.length;i++){const d=toDate(times[i].aimed_departure_time||times[i].aimed_arrival_time);if(d&&d.getTime()>=now-15*60e3){from=Math.max(0,stopAt[Math.max(0,i-1)]);break}}
-  let k=from,best=Infinity;
-  for(let i=from;i<pts.length;i++){const d=dist(bus[0],bus[1],pts[i][0],pts[i][1]);if(d<best){best=d;k=i}}
-  sel.split=k;
-  L.polyline(pts.slice(0,k+1),{color:'#8a7f80',weight:4,opacity:.45,interactive:false}).addTo(sel.layer);
-  sel.aheadPts=pts.slice(k+1);
-  sel.head=L.polyline([bus,...sel.aheadPts],{color:'#7b1e2b',weight:5,dashArray:'1 10',lineCap:'round',interactive:false}).addTo(sel.layer);
-  times.forEach((t,i)=>{
-    const loc=t.stop&&t.stop.location;if(!Array.isArray(loc))return;
-    const ahead=stopAt[i]>k,when=hhmm(toDate(t.aimed_departure_time||t.aimed_arrival_time));
-    L.circleMarker([+loc[1],+loc[0]],{radius:ahead?6:4,color:ahead?'#7b1e2b':'#8a7f80',weight:2,fillColor:'#fff',fillOpacity:1,opacity:ahead?1:.6})
-      .bindTooltip(esc(t.stop.name)+(when?' · '+when:''),{direction:'top',offset:[0,-6]}).addTo(sel.layer);
-  });
+  sel.behind.setLatLngs([...p.pts.slice(0,pt.i),busPos]);
+  sel.ahead.setLatLngs([busPos,...p.pts.slice(pt.i)]);
+  sel.stops.forEach((c,i)=>{if(!c)return;const ahead=p.stopS[i]>s;
+    c.setStyle({color:ahead?'#7b1e2b':'#8a7f80',opacity:ahead?1:.6,radius:ahead?6:4})});
+  sel.s=s;
 }
 function renderPanel(){
-  const v=vehicles.find(x=>x.vehicle_id===sel.id);
-  const head='<li class="rhead"><div class="no">'+esc(v?.service_name||'?')+'</div><div><div class="dest">'+esc(v?.destination||sel.trip?.headsign||'Destination not known')+'</div><div class="meta">Fleet '+esc(v?.fleet||'')+(v?.last_gps_fix?' · seen '+ago(Math.max(0,Date.now()/1000-v.last_gps_fix)):'')+'</div></div><button class="btn sec" id="close" aria-label="Back to nearest buses">✕</button></li>';
+  const v=vehicles.find(x=>x.vehicle_id===sel.id),t=selTrip();
+  const head='<li class="rhead"><div class="no">'+esc(v?.service_name||'?')+'</div><div><div class="dest">'+esc(v?.destination||t?.trip?.headsign||'Destination not known')+'</div><div class="meta">Fleet '+esc(v?.fleet||'')+(v?.last_gps_fix?' · last report '+ago(Math.max(0,Date.now()/1000-v.last_gps_fix)):'')+'</div></div><button class="btn sec" id="close" aria-label="Back to nearest buses">✕</button></li>';
   let body='';
   if(!v)body='<li class="msg">This bus has left the area or stopped reporting.</li>';
-  else if(sel.status==='loading')body='<li class="msg">Loading route…</li>';
-  else if(sel.status==='none')body='<li class="msg">No timetabled route is available for this bus.</li>';
-  else if(sel.status==='error')body='<li class="msg">Couldn’t load the route for this bus.</li>';
+  else if(!t)body='<li class="msg">No timetabled route is available for this bus.</li>';
+  else if(t.status==='loading')body='<li class="msg">Loading route…</li>';
+  else if(t.status==='none')body='<li class="msg">No timetabled route is available for this bus.</li>';
+  else if(t.status==='error')body='<li class="msg">Couldn’t load the route for this bus.</li>';
   else{
-    const times=sel.trip.times,{stopAt}=buildPath(times);
-    const next=times.map((t,i)=>({t,i})).filter(o=>stopAt[o.i]>(sel.split??-1)).slice(0,15);
-    body=next.length?next.map(o=>'<li><button class="stop" data-s="'+o.i+'"><span class="dot"></span><span class="sname">'+esc(o.t.stop?.name||'Stop')+'</span><span class="stime">'+esc(hhmm(toDate(o.t.aimed_departure_time||o.t.aimed_arrival_time)))+'</span></button></li>').join('')
+    updateRouteLine();
+    const p=t.path,s=sel.s??0;
+    const next=p.times.map((tm,i)=>({tm,i})).filter(o=>p.stopS[o.i]>s).slice(0,15);
+    body=next.length?'<li class="sub">Next stops · timetabled times</li>'+next.map(o=>'<li><button class="stop" data-s="'+o.i+'"><span class="dot"></span><span class="sname">'+esc(o.tm.stop?.name||'Stop')+'</span><span class="stime">'+esc(hhmm(stopTime(o.tm)))+'</span></button></li>').join('')
       :'<li class="msg">This bus is at the end of its route.</li>';
-    if(next.length)body='<li class="sub">Next stops · timetabled times</li>'+body;
   }
   status('Selected bus');
   $('list').innerHTML=head+body;
@@ -345,7 +427,7 @@ function renderPanel(){
 $('list').addEventListener('click',e=>{
   if(e.target.closest('#close')){deselect();return}
   const s=e.target.closest('button[data-s]');
-  if(s&&sel&&sel.trip){const loc=sel.trip.times[+s.dataset.s]?.stop?.location;if(Array.isArray(loc))map.setView([+loc[1],+loc[0]],17);return}
+  const st=sel&&selTrip();if(s&&st&&st.trip){const loc=st.trip.times[+s.dataset.s]?.stop?.location;if(Array.isArray(loc))map.setView([+loc[1],+loc[0]],17);return}
   const b=e.target.closest('button[data-i]');if(b)select(b.dataset.i);
 });
 $('grab').addEventListener('click',()=>openSheet($('sheet').classList.contains('min')));
@@ -361,10 +443,10 @@ $('form').addEventListener('submit',e=>{
   save('radius',cfg.radius);save('filter',cfg.filter);save('others',cfg.trams);save('src',cfg.src);
   dlg.classList.remove('on');drawRing();lastOk=0;poll();
 });
-document.addEventListener('visibilitychange',()=>{if(document.hidden){clearInterval(timer);timer=null}else if(!timer){poll();timer=setInterval(poll,15000)}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){clearInterval(timer);timer=null}else if(!timer){poll();timer=setInterval(poll,POLL)}});
 
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
-drawRing();locate();poll();timer=setInterval(poll,15000);
+drawRing();locate();poll();timer=setInterval(poll,POLL);
 }
 </script>
 </body>
