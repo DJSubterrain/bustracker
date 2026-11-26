@@ -86,7 +86,7 @@ select,input{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border-r
   <form class="card" id="form">
     <h2 id="dlgT">Settings</h2>
     <label>Show buses within
-      <select id="radius"><option value="500">500 m</option><option value="1000">1 km</option><option value="2000">2 km</option><option value="5000">5 km</option></select>
+      <select id="radius"><option value="402">¼ mile</option><option value="805">½ mile</option><option value="1609">1 mile</option><option value="3219">2 miles</option><option value="4828">3 miles</option></select>
     </label>
     <label>Only these services <span class="hint">Comma-separated, e.g. 22, 44, X25. Leave blank for all.</span>
       <input id="filter" inputmode="text" autocomplete="off" placeholder="All services">
@@ -110,7 +110,9 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const load=(k,d)=>{try{const v=localStorage.getItem('bt_'+k);return v===null?d:JSON.parse(v)}catch(e){return d}};
 const save=(k,v)=>{try{localStorage.setItem('bt_'+k,JSON.stringify(v))}catch(e){}};
 let src0=load('src',DEFAULT_SRC);if(/tfe-opendata/.test(src0))src0=DEFAULT_SRC;
-const cfg={radius:load('radius',1000),filter:load('filter',''),trams:load('others',false),src:src0};
+const RADII=[402,805,1609,3219,4828];
+const snapR=m=>RADII.reduce((a,b)=>Math.abs(b-m)<Math.abs(a-m)?b:a);
+const cfg={radius:snapR(+load('radius',805)||805),filter:load('filter',''),trams:load('others',false),src:src0};
 
 const map=L.map('map',{zoomControl:false,attributionControl:true}).setView(CITY,15);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap · Live data: bustimes.org'}).addTo(map);
@@ -118,7 +120,9 @@ const markers=new Map();
 let me=null,meMarker=null,ring=null,follow=true,vehicles=[],timer=null,lastOk=0,usingCity=false;
 
 const dist=(a,b,c,d)=>{const R=6371e3,r=x=>x*Math.PI/180,dl=r(c-a),dn=r(d-b);const h=Math.sin(dl/2)**2+Math.cos(r(a))*Math.cos(r(c))*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(h))};
-const fmtD=m=>m<1000?Math.round(m/10)*10+' m':(m/1000).toFixed(1)+' km';
+// UK style: yards for short distances, miles beyond about a fifth of a mile
+const fmtD=m=>{const yd=m*1.09361;if(yd<350)return Math.max(10,Math.round(yd/10)*10)+' yd';const mi=m/1609.344;
+  return ({402:'¼ mile',805:'½ mile',1609:'1 mile',3219:'2 miles',4828:'3 miles'})[Math.round(m)]||(mi<10?mi.toFixed(1):Math.round(mi))+' mi'};
 const ago=s=>s<60?'just now':Math.round(s/60)+' min ago';
 const kind=v=>v.service_name?'':'unk';
 const opOf=u=>((String(u||'').match(/\/vehicles\/([a-z]+)-/)||[])[1]||'');
